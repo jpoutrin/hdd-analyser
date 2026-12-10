@@ -1,9 +1,15 @@
 use std::{
     fs::{self, File},
-    io::{self, BufRead, BufReader, Cursor, Read, Seek},
+    io::{self, BufRead, Cursor, Read, Seek, Write},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Output, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use image::{DynamicImage, ImageReader, Limits, imageops::FilterType};
@@ -21,9 +27,79 @@ use ratatui_image::{
     protocol::StatefulProtocol,
 };
 
-const FILE_BYTES: u64 = 32 * 1024 * 1024;
+const FILE_BYTES: usize = 32 * 1024 * 1024;
+const FILE_TOO_LARGE: &str = "File too large to preview (32 MiB limit).";
 const TEXT_BYTES: usize = 256 * 1024;
 const TEXT_LINES: usize = 4_000;
+const PDF_INFO_BYTES: usize = 64 * 1024;
+const PDF_PAGE_BYTES: usize = 8 * 1024 * 1024;
+const PDF_ERROR_BYTES: usize = 64 * 1024;
+const PDF_TIMEOUT: Duration = Duration::from_secs(10);
+const PDF_TICK_MS: libc::c_int = 10;
+
+// The app keeps this slot even while the preview pane is closed.
+#[derive(Default)]
+pub struct Worker {
+    active: Option<Active>,
+}
+
+struct Active {
+    cancelled: Arc<Cancellation>,
+    handle: JoinHandle<Result<Content, String>>,
+}
+
+impl Worker {
+    pub fn poll(&mut self, mut preview: Option<&mut Preview>) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|job| job.handle.is_finished())
+        {
+            let job = self.active.take().unwrap();
+            let result = job.handle.join();
+            if let Some(preview) = preview.as_deref_mut()
+                && matches!(&preview.state, State::Loading(token) if Arc::ptr_eq(token, &job.cancelled))
+            {
+                preview.state = match result {
+                    Ok(Ok(content)) => State::Ready(content),
+                    Ok(Err(err)) => State::Failed(err),
+                    Err(_) => State::Failed("Preview worker failed".into()),
+                };
+            }
+        }
+        let Some(preview) = preview else {
+            return self.active.is_some();
+        };
+        if self.active.is_none() && matches!(preview.state, State::Queued(_)) {
+            let cancelled = Arc::new(Cancellation::default());
+            let State::Queued(request) =
+                std::mem::replace(&mut preview.state, State::Loading(cancelled.clone()))
+            else {
+                unreachable!()
+            };
+            let token = cancelled.clone();
+            match thread::Builder::new().spawn(move || {
+                let content = request.load(&token)?;
+                token.check()?;
+                Ok(content)
+            }) {
+                Ok(handle) => self.active = Some(Active { cancelled, handle }),
+                Err(err) => preview.state = State::Failed(message(err)),
+            }
+        }
+        matches!(preview.state, State::Queued(_) | State::Loading(_))
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(job) = self.active.take() {
+            job.cancelled.request();
+            // Wait for subprocess cleanup without joining a blocked file read or image decode.
+            let _poppler = job.cancelled.poppler.lock();
+        }
+    }
+}
 
 pub struct Preview {
     path: PathBuf,
@@ -33,72 +109,72 @@ pub struct Preview {
 }
 
 enum State {
-    Loading(PathBuf, JoinHandle<Result<Content, String>>),
+    Queued(Request),
+    Loading(Arc<Cancellation>),
     Ready(Content),
     Failed(String),
+}
+
+enum Request {
+    File(PathBuf),
+    Pdf(PdfPage),
+}
+
+impl Request {
+    fn load(self, cancelled: &Cancellation) -> Result<Content, String> {
+        match self {
+            Self::File(path) => load(&path, cancelled),
+            Self::Pdf(page) => pdf_page(page, cancelled),
+        }
+    }
+}
+
+struct PdfPage {
+    bytes: Vec<u8>,
+    number: usize,
+    count: usize,
 }
 
 enum Content {
     Text(String),
     Raster {
         image: DynamicImage,
-        pdf: Option<(usize, usize)>,
+        pdf: Option<PdfPage>,
         graphics: Option<Box<StatefulProtocol>>,
     },
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 impl Preview {
     pub fn new(path: PathBuf) -> Self {
         Self {
-            state: Self::loading(&path),
+            state: State::Queued(Request::File(path.clone())),
             path,
             scroll: (0, 0),
             height: 1,
         }
     }
 
-    fn loading(path: &Path) -> State {
-        let source = path.to_owned();
-        State::Loading(source.clone(), thread::spawn(move || load(&source)))
+    fn cancel(&self) {
+        if let State::Loading(cancelled) = &self.state {
+            cancelled.request();
+        }
     }
 
     pub fn select(&mut self, path: PathBuf) {
+        self.cancel();
+        self.state = State::Queued(Request::File(path.clone()));
         self.path = path;
         self.scroll = (0, 0);
-        // Finish the active decode before starting another, even during key repeat.
-        if !matches!(self.state, State::Loading(..)) {
-            self.state = Self::loading(&self.path);
-        }
-    }
-
-    pub fn poll(&mut self) -> bool {
-        if let State::Loading(_, worker) = &self.state {
-            if !worker.is_finished() {
-                return true;
-            }
-            let State::Loading(source, worker) = std::mem::replace(
-                &mut self.state,
-                State::Failed("Preview worker failed".into()),
-            ) else {
-                unreachable!()
-            };
-            let result = worker.join();
-            if source != self.path {
-                self.state = Self::loading(&self.path);
-                return true;
-            }
-            if let Ok(result) = result {
-                self.state = match result {
-                    Ok(content) => State::Ready(content),
-                    Err(err) => State::Failed(err),
-                };
-            }
-        }
-        false
     }
 
     pub fn key(&mut self, key: KeyCode) {
-        match &self.state {
+        match &mut self.state {
             State::Ready(Content::Text(text)) => {
                 let last = (text.lines().count() as u16).saturating_sub(self.height);
                 let (row, column) = &mut self.scroll;
@@ -112,21 +188,16 @@ impl Preview {
                     _ => {}
                 }
             }
-            State::Ready(Content::Raster {
-                pdf: Some((page, pages)),
-                ..
-            }) => {
-                let next = match key {
-                    KeyCode::Left | KeyCode::PageUp if *page > 1 => page - 1,
-                    KeyCode::Right | KeyCode::PageDown if page < pages => page + 1,
+            State::Ready(Content::Raster { pdf, .. }) => {
+                let Some(page) = pdf.as_mut() else { return };
+                page.number = match key {
+                    KeyCode::Left | KeyCode::PageUp if page.number > 1 => page.number - 1,
+                    KeyCode::Right | KeyCode::PageDown if page.number < page.count => {
+                        page.number + 1
+                    }
                     _ => return,
                 };
-                let pages = *pages;
-                let path = self.path.clone();
-                self.state = State::Loading(
-                    path.clone(),
-                    thread::spawn(move || pdf_page(&path, next, pages)),
-                );
+                self.state = State::Queued(Request::Pdf(pdf.take().unwrap()));
             }
             _ => {}
         }
@@ -138,7 +209,7 @@ impl Preview {
         let inner = block.inner(area);
         self.height = inner.height.max(1);
         match &mut self.state {
-            State::Loading(..) => {
+            State::Queued(_) | State::Loading(_) => {
                 frame.render_widget(Paragraph::new("Loading preview…").block(block), area)
             }
             State::Failed(err) => frame.render_widget(
@@ -171,8 +242,8 @@ impl Preview {
                 graphics,
             }) => {
                 let mode = draw_raster(frame, inner, image, graphics, picker);
-                let footer = if let Some((page, pages)) = pdf {
-                    format!(" Page {page}/{pages} · ←→ Page · {mode} ")
+                let footer = if let Some(page) = pdf {
+                    format!(" Page {}/{} · ←→ Page · {mode} ", page.number, page.count)
                 } else {
                     format!(" {mode} ")
                 };
@@ -182,22 +253,52 @@ impl Preview {
     }
 }
 
-fn load(path: &Path) -> Result<Content, String> {
-    let metadata = fs::symlink_metadata(path).map_err(message)?;
+fn snapshot(path: &Path, cancelled: &Cancellation) -> Result<Vec<u8>, String> {
+    cancelled.check()?;
+    let not_regular = "The selected path is no longer a regular file";
+    if !fs::symlink_metadata(path).map_err(message)?.is_file() {
+        return Err(not_regular.into());
+    }
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(message)?;
+    let metadata = file.metadata().map_err(message)?;
     if !metadata.is_file() {
-        return Err("The selected path is no longer a regular file".into());
+        return Err(not_regular.into());
     }
-    if metadata.len() > FILE_BYTES {
-        return Err("File too large to preview (32 MiB limit).".into());
+    if metadata.len() > FILE_BYTES as u64 {
+        return Err(FILE_TOO_LARGE.into());
     }
-    let mut reader = BufReader::new(File::open(path).map_err(message)?);
-    if reader.fill_buf().map_err(message)?.starts_with(b"%PDF-")
+    read_snapshot(file, cancelled)
+}
+
+fn read_snapshot(reader: impl Read, cancelled: &Cancellation) -> Result<Vec<u8>, String> {
+    let mut reader = reader.take(FILE_BYTES as u64 + 1);
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        cancelled.check()?;
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) if bytes.len() + n > FILE_BYTES => return Err(FILE_TOO_LARGE.into()),
+            Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(message(err)),
+        }
+    }
+}
+
+fn load(path: &Path, cancelled: &Cancellation) -> Result<Content, String> {
+    let bytes = snapshot(path, cancelled)?;
+    if bytes.starts_with(b"%PDF-")
         || path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
     {
-        let info = poppler("pdfinfo", &[], path)?;
-        let pages = String::from_utf8_lossy(&info)
+        let info = poppler("pdfinfo", &[], &bytes, PDF_INFO_BYTES, cancelled)?;
+        let count = String::from_utf8_lossy(&info)
             .lines()
             .find_map(|line| {
                 line.strip_prefix("Pages:")?
@@ -207,23 +308,26 @@ fn load(path: &Path) -> Result<Content, String> {
                     .filter(|&count| count > 0)
             })
             .ok_or_else(|| "Could not read the PDF page count".to_owned())?;
-        return pdf_page(path, 1, pages);
+        return pdf_page(
+            PdfPage {
+                bytes,
+                number: 1,
+                count,
+            },
+            cancelled,
+        );
     }
-    let image = ImageReader::new(&mut reader)
+    let image = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(message)?;
     if image.format().is_some() {
+        cancelled.check()?;
         return Ok(Content::Raster {
             image: decode(image)?,
             pdf: None,
             graphics: None,
         });
     }
-    let mut bytes = Vec::new();
-    reader
-        .take(TEXT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(message)?;
     text_preview(&bytes)
 }
 
@@ -271,8 +375,8 @@ fn decode<R: BufRead + Seek>(mut reader: ImageReader<R>) -> Result<DynamicImage,
     })
 }
 
-fn pdf_page(path: &Path, page: usize, pages: usize) -> Result<Content, String> {
-    let number = page.to_string();
+fn pdf_page(page: PdfPage, cancelled: &Cancellation) -> Result<Content, String> {
+    let number = page.number.to_string();
     let bytes = poppler(
         "pdftoppm",
         &[
@@ -285,26 +389,39 @@ fn pdf_page(path: &Path, page: usize, pages: usize) -> Result<Content, String> {
             "1200",
             "-png",
         ],
-        path,
+        &page.bytes,
+        PDF_PAGE_BYTES,
+        cancelled,
     )?;
+    cancelled.check()?;
     let image = decode(ImageReader::with_format(
         Cursor::new(bytes),
         image::ImageFormat::Png,
     ))?;
     Ok(Content::Raster {
         image,
-        pdf: Some((page, pages)),
+        pdf: Some(page),
         graphics: None,
     })
 }
 
-fn poppler(tool: &str, args: &[&str], path: &Path) -> Result<Vec<u8>, String> {
-    let output = Command::new(tool)
+fn poppler(
+    tool: &str,
+    args: &[&str],
+    input: &[u8],
+    output_limit: usize,
+    cancelled: &Cancellation,
+) -> Result<Vec<u8>, String> {
+    let _running = cancelled.poppler.lock().map_err(message)?;
+    cancelled.check()?;
+    let mut child = Command::new(tool)
         .args(args)
-        .arg(path)
+        .arg("-")
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 "PDF previews require Poppler (brew install poppler)".into()
@@ -312,6 +429,7 @@ fn poppler(tool: &str, args: &[&str], path: &Path) -> Result<Vec<u8>, String> {
                 message(err)
             }
         })?;
+    let output = collect_output(&mut child, input, output_limit, PDF_TIMEOUT, cancelled)?;
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -321,7 +439,156 @@ fn poppler(tool: &str, args: &[&str], path: &Path) -> Result<Vec<u8>, String> {
         .next()
         .filter(|line| !line.is_empty())
         .unwrap_or("Could not render PDF")
-        .to_owned())
+        .chars()
+        .map(|ch| if ch.is_control() { '�' } else { ch })
+        .collect())
+}
+
+fn collect_output(
+    child: &mut Child,
+    mut input: &[u8],
+    output_limit: usize,
+    timeout: Duration,
+    cancelled: &Cancellation,
+) -> Result<Output, String> {
+    let started = Instant::now();
+    let result = (|| {
+        let mut stdin = child.stdin.take();
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let mut pipes = [
+            pipe_events(&stdin, libc::POLLOUT),
+            pipe_events(&stdout, libc::POLLIN),
+            pipe_events(&stderr, libc::POLLIN),
+        ];
+        for fd in pipes.iter().map(|pipe| pipe.fd).filter(|&fd| fd >= 0) {
+            // SAFETY: Each fd is owned by a live pipe above.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags == -1 {
+                return Err(message(io::Error::last_os_error()));
+            }
+            // SAFETY: The same live fd and its flags are valid for F_SETFL.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+                return Err(message(io::Error::last_os_error()));
+            }
+        }
+        let mut output = Vec::new();
+        let mut errors = Vec::new();
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            cancelled.check()?;
+            if started.elapsed() >= timeout {
+                return Err("PDF preview timed out".into());
+            }
+            let status = child.try_wait().map_err(message)?;
+            if let Some(status) = status
+                && stdout.is_none()
+                && stderr.is_none()
+            {
+                return Ok(Output {
+                    status,
+                    stdout: output,
+                    stderr: errors,
+                });
+            }
+            if input.is_empty() || status.is_some() {
+                stdin = None;
+                pipes[0].fd = -1;
+            }
+            // SAFETY: poll gets the live array; negative fds are ignored.
+            if unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as _, PDF_TICK_MS) } == -1 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(message(err));
+            }
+            if pipes[0].revents != 0
+                && let Some(pipe) = &mut stdin
+            {
+                match pipe.write(&input[..input.len().min(buffer.len())]) {
+                    Ok(n) => input = &input[n..],
+                    Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                        stdin = None;
+                        pipes[0].fd = -1;
+                    }
+                    Err(err) if retry_io(&err) => {}
+                    Err(err) => return Err(message(err)),
+                }
+            }
+            if pipes[1].revents != 0 {
+                drain_pipe(&mut stdout, &mut buffer, &mut output, output_limit)?;
+                if stdout.is_none() {
+                    pipes[1].fd = -1;
+                }
+            }
+            if pipes[2].revents != 0 {
+                drain_pipe(&mut stderr, &mut buffer, &mut errors, PDF_ERROR_BYTES)?;
+                if stderr.is_none() {
+                    pipes[2].fd = -1;
+                }
+            }
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn pipe_events(pipe: &Option<impl AsRawFd>, events: libc::c_short) -> libc::pollfd {
+    libc::pollfd {
+        fd: pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+        events,
+        revents: 0,
+    }
+}
+
+fn drain_pipe(
+    pipe: &mut Option<impl Read>,
+    buffer: &mut [u8],
+    output: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), String> {
+    if let Some(reader) = pipe {
+        match reader.read(buffer) {
+            Ok(0) => *pipe = None,
+            Ok(n) if output.len() + n > limit => {
+                return Err("PDF preview output exceeded its limit".into());
+            }
+            Ok(n) => output.extend_from_slice(&buffer[..n]),
+            Err(err) if retry_io(&err) => {}
+            Err(err) => return Err(message(err)),
+        }
+    }
+    Ok(())
+}
+
+fn retry_io(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+#[derive(Default)]
+struct Cancellation {
+    requested: AtomicBool,
+    poppler: Mutex<()>,
+}
+
+impl Cancellation {
+    fn request(&self) {
+        self.requested.store(true, Ordering::Relaxed);
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.requested.load(Ordering::Relaxed) {
+            return Err("Preview cancelled".into());
+        }
+        Ok(())
+    }
 }
 
 fn message(err: impl std::fmt::Display) -> String {
@@ -417,6 +684,175 @@ impl Widget for Raster<'_> {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+    use std::{
+        os::unix::{fs::symlink, process::ExitStatusExt},
+        sync::mpsc,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn snapshot_rejects_symlinks_and_bounds_reads() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hdd-preview-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("text");
+        let link = dir.join("link");
+        fs::write(&path, b"preview").unwrap();
+        symlink(&path, &link).unwrap();
+        let cancelled = Cancellation::default();
+        let bytes = snapshot(&path, &cancelled);
+        let symlink_preview = snapshot(&link, &cancelled);
+        let directory_preview = snapshot(&dir, &cancelled);
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(bytes.unwrap(), b"preview");
+        assert!(symlink_preview.is_err());
+        assert!(directory_preview.is_err());
+        assert_eq!(
+            read_snapshot(io::repeat(b'x'), &cancelled).unwrap_err(),
+            FILE_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn pdf_page_turn_queues_the_same_bytes() {
+        let mut preview = Preview::new(PathBuf::from("report.pdf"));
+        preview.state = State::Ready(Content::Raster {
+            image: DynamicImage::new_rgb8(1, 1),
+            pdf: Some(PdfPage {
+                bytes: b"snapshot".to_vec(),
+                number: 1,
+                count: 2,
+            }),
+            graphics: None,
+        });
+        preview.key(KeyCode::PageUp);
+        assert!(matches!(preview.state, State::Ready(_)));
+        preview.key(KeyCode::PageDown);
+        let State::Queued(Request::Pdf(page)) = &preview.state else {
+            panic!("expected a page job using the existing snapshot");
+        };
+        assert_eq!(
+            (page.number, page.count, page.bytes.as_slice()),
+            (2, 2, b"snapshot".as_slice())
+        );
+    }
+
+    #[test]
+    fn worker_waits_for_closed_job_and_discards_its_result() {
+        let mut worker = Worker::default();
+        let (release, wait) = mpsc::channel();
+        let cancelled = Arc::new(Cancellation::default());
+        worker.active = Some(Active {
+            cancelled: cancelled.clone(),
+            handle: thread::spawn(move || {
+                let _ = wait.recv();
+                Ok(Content::Text("obsolete".into()))
+            }),
+        });
+        let mut first = Preview::new(PathBuf::new());
+        first.state = State::Loading(cancelled.clone());
+        drop(first);
+        assert!(cancelled.check().is_err());
+
+        let mut reopened = Preview::new(PathBuf::new());
+        assert!(worker.poll(Some(&mut reopened)));
+        assert!(matches!(reopened.state, State::Queued(_)));
+        release.send(()).unwrap();
+        let started = Instant::now();
+        while worker.poll(Some(&mut reopened)) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(reopened.state, State::Failed(_)));
+    }
+
+    fn test_child(command: &mut Command) -> Child {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn collect_output_streams_input_and_caps_both_outputs() {
+        let input = vec![b'x'; 1024 * 1024];
+        let timeout = Duration::from_secs(5);
+        let cancelled = Cancellation::default();
+        let mut child = test_child(&mut Command::new("/bin/cat"));
+        let output = collect_output(&mut child, &input, input.len(), timeout, &cancelled).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, input);
+        assert!(output.stderr.is_empty());
+
+        for mut command in [Command::new("/bin/cat"), {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "exec /bin/cat >&2"]);
+            command
+        }] {
+            let mut child = test_child(&mut command);
+            let err = collect_output(&mut child, &input, 32, timeout, &cancelled).unwrap_err();
+            assert!(err.contains("output exceeded"));
+            assert!(child.try_wait().unwrap().is_some());
+        }
+    }
+
+    fn assert_child_killed_and_reaped(child: &mut Child) {
+        // SAFETY: The pid is from this test's child and WNOHANG cannot block.
+        let waited = unsafe { libc::waitpid(child.id() as _, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(waited, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert_eq!(
+            child.try_wait().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+    }
+
+    #[test]
+    fn collect_output_kills_and_reaps_on_timeout() {
+        let mut child = test_child(Command::new("/bin/sleep").arg("30"));
+        let err = collect_output(
+            &mut child,
+            b"",
+            32,
+            Duration::from_millis(20),
+            &Cancellation::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"));
+        assert_child_killed_and_reaped(&mut child);
+    }
+
+    #[test]
+    fn worker_shutdown_waits_for_child_cleanup() {
+        let mut worker = Worker::default();
+        let cancelled = Arc::new(Cancellation::default());
+        let token = cancelled.clone();
+        let (started, running) = mpsc::channel();
+        let (reaped, finished) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _running = token.poppler.lock().unwrap();
+            let mut child = test_child(Command::new("/bin/sleep").arg("30"));
+            started.send(()).unwrap();
+            let err = collect_output(&mut child, b"", 32, PDF_TIMEOUT, &token).unwrap_err();
+            assert_child_killed_and_reaped(&mut child);
+            assert!(err.contains("cancelled"));
+            reaped.send(()).unwrap();
+            Err(err)
+        });
+        worker.active = Some(Active { cancelled, handle });
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(worker);
+        finished.try_recv().unwrap();
+    }
 
     #[test]
     fn raster_uses_native_graphics_when_available() {

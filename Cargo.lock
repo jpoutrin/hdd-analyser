@@ -337,8 +337,10 @@ name = "hdd-analyser"
 version = "0.1.0"
 dependencies = [
  "image",
+ "libc",
  "ratatui",
  "ratatui-image",
+ "rustix 1.1.6",
 ]
 
 [[package]]
