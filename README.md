@@ -1,6 +1,6 @@
 # HDD Analyser
 
-A read-only disk usage explorer for macOS, built in Rust with Ratatui. The folder tree is sorted by allocated size, and the rings show how each folder's space is divided among its subfolders.
+A disk usage explorer for macOS, built in Rust with Ratatui. Scans are read-only. The folder tree is sorted by allocated size, and the rings show how each folder's space is divided among its subfolders.
 
 ## Run
 
@@ -14,13 +14,21 @@ cargo run --release -- --disk               # macOS startup disk
 
 | Key | Action |
 | --- | --- |
-| ↑ / ↓ | Select a folder |
+| ↑ / ↓ or click a ring slice | Select a folder |
 | → / ← | Expand or collapse; move to a child or parent if already expanded/collapsed |
 | Enter / Backspace | Zoom the rings into the selected folder / back out |
 | H / D / R | Scan home / scan the startup disk / rescan |
-| Esc / Q | Cancel the scan / quit |
+| Tab | Switch between the folder tree and files directly inside the selected folder |
+| T | Open the selected folder (or the selected file's parent) in a new Herdr tab |
+| O | Open the selected folder in Finder, or reveal the selected file |
+| Delete / X | Ask to move the selected file or folder to Trash; confirm with Y or cancel with N/Esc |
+| Esc / Q | Return to the tree or cancel the scan / quit |
 
-The white sector marks the selected folder if it is visible in the chart. Gaps can represent files stored directly in a folder or subfolders too small to draw. The Usage column is relative to the entire scan, even when the rings are zoomed.
+While a scan runs, the status line shows a spinner and a live count of entries checked. Press Esc to cancel.
+
+Herdr needs a running session. Move to Trash requires macOS 15 or newer and never permanently deletes items. The scan root and startup volumes are protected. After a successful move, the app rescans the original scope.
+
+The white slice marks the selected folder. Slices in the same branch share a color family, with different shades for subfolders. Gaps can represent files stored directly in a folder or subfolders too small to draw; a larger terminal shows more detail. The Usage column is relative to the entire scan, even when the rings are zoomed.
 
 The startup scan covers the System and Data volumes, not other mounted drives. Scans skip symlinks and count hard-linked files once. Unreadable entries are reported; if you need protected folders included, review **System Settings → Privacy & Security → Full Disk Access** for your terminal app. Results are estimates of allocated file space, not necessarily what macOS reports as used or reclaimable: APFS clones and snapshots can make those numbers differ.
 

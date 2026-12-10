@@ -1,25 +1,32 @@
+mod actions;
 mod rings;
 mod scan;
 
 use std::{
     collections::HashSet,
     env, io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    path::Path,
+    sync::{Arc, atomic::Ordering},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ratatui::{
     Frame,
-    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    layout::{Constraint, Layout},
+    crossterm::{
+        event::{
+            self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+            KeyModifiers, MouseButton, MouseEventKind,
+        },
+        execute,
+    },
+    layout::{Constraint, Layout, Position, Rect},
     style::{Color, Style, Stylize},
-    widgets::{Block, Cell, Paragraph, Row, Table, TableState},
+    widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
 };
-use scan::{Scan, Scope};
+use scan::{Scan, ScanProgress, Scope};
+
+const SCAN_TICK: Duration = Duration::from_millis(120);
 
 const USAGE: &str =
     "Usage: hdd-analyser [--disk | FOLDER]\nWithout arguments, scan your home folder.";
@@ -42,21 +49,36 @@ fn main() -> io::Result<()> {
         },
     };
     ratatui::run(|terminal| {
+        let _mouse = MouseCapture;
+        execute!(io::stdout(), EnableMouseCapture)?;
         let mut app = App::new(scope);
         loop {
             app.finish_scan();
             terminal.draw(|frame| app.draw(frame))?;
-            if app.worker.is_some() && !event::poll(Duration::from_millis(120))? {
+            if app.worker.is_some() && !event::poll(SCAN_TICK)? {
                 continue;
             }
-            if let Event::Key(key) = event::read()?
-                && key.kind != KeyEventKind::Release
-                && !app.key(key)
-            {
-                return Ok(());
+            match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    if !app.key(key) {
+                        return Ok(());
+                    }
+                }
+                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+                    app.select_ring(Position::new(mouse.column, mouse.row));
+                }
+                _ => {}
             }
         }
     })
+}
+
+struct MouseCapture;
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
 }
 
 fn home() -> io::Result<Scope> {
@@ -65,15 +87,29 @@ fn home() -> io::Result<Scope> {
         .ok_or_else(|| io::Error::other("Home folder not found"))
 }
 
+struct ScanWorker {
+    handle: JoinHandle<io::Result<Scan>>,
+    progress: Arc<ScanProgress>,
+    started: Instant,
+}
+
+struct FileView {
+    entries: Vec<actions::FileEntry>,
+    selected: usize,
+}
+
 struct App {
     scope: Scope,
-    worker: Option<(JoinHandle<io::Result<Scan>>, Arc<AtomicBool>)>,
+    worker: Option<ScanWorker>,
     scan: Scan,
     status: String,
     expanded: HashSet<usize>,
     rows: Vec<(usize, usize)>,
     selected: usize,
     centre: usize,
+    chart_area: Rect,
+    files: Option<FileView>,
+    trash: Option<actions::PendingTrash>,
 }
 
 impl App {
@@ -87,6 +123,9 @@ impl App {
             rows: Vec::new(),
             selected: 0,
             centre: 0,
+            chart_area: Rect::ZERO,
+            files: None,
+            trash: None,
         };
         app.start(scope);
         app
@@ -95,8 +134,8 @@ impl App {
     fn start(&mut self, scope: Scope) {
         self.cancel();
         self.status = match &scope {
-            Scope::Folder(path) => format!("Scanning {}…", path.display()),
-            Scope::StartupDisk => "Scanning the System and Data volumes…".into(),
+            Scope::Folder(path) => path.display().to_string(),
+            Scope::StartupDisk => "System and Data volumes".into(),
         };
         self.scope = scope.clone();
         self.scan = Scan::default();
@@ -104,14 +143,19 @@ impl App {
         self.rows.clear();
         self.selected = 0;
         self.centre = 0;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&cancelled);
-        self.worker = Some((thread::spawn(move || scan::scan(scope, &flag)), cancelled));
+        self.files = None;
+        let progress = Arc::new(ScanProgress::default());
+        let shared = Arc::clone(&progress);
+        self.worker = Some(ScanWorker {
+            handle: thread::spawn(move || scan::scan(scope, &shared)),
+            progress,
+            started: Instant::now(),
+        });
     }
 
     fn cancel(&mut self) {
-        if let Some((_, flag)) = self.worker.take() {
-            flag.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            worker.progress.cancelled.store(true, Ordering::Relaxed);
             self.status = "Scan cancelled".into();
         }
     }
@@ -120,12 +164,12 @@ impl App {
         if !self
             .worker
             .as_ref()
-            .is_some_and(|(worker, _)| worker.is_finished())
+            .is_some_and(|worker| worker.handle.is_finished())
         {
             return;
         }
-        let (worker, _) = self.worker.take().unwrap();
-        match worker.join() {
+        let worker = self.worker.take().unwrap();
+        match worker.handle.join() {
             Ok(Ok(scan)) => {
                 self.scan = scan;
                 self.rebuild_rows();
@@ -164,16 +208,57 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) -> bool {
+        if matches!(key.code, KeyCode::Char('q' | 'Q'))
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            return false;
+        }
+        if self.trash.is_some() {
+            match key.code {
+                KeyCode::Char('y' | 'Y')
+                    if key.kind == KeyEventKind::Press
+                        && (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
+                {
+                    match self.trash.take().unwrap().move_to_trash() {
+                        Ok(()) => {
+                            self.start(self.scope.clone());
+                            self.status.insert_str(0, "Moved to Trash · ");
+                        }
+                        Err(err) => self.status = format!("Could not move to Trash: {err}"),
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+                    self.trash = None;
+                    self.status = "Move to Trash cancelled".into();
+                }
+                _ => {}
+            }
+            return true;
+        }
         match key.code {
-            KeyCode::Char('q' | 'Q') => return false,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
             KeyCode::Char('h' | 'H') => match home() {
                 Ok(scope) => self.start(scope),
                 Err(err) => self.status = err.to_string(),
             },
             KeyCode::Char('d' | 'D') => self.start(Scope::StartupDisk),
             KeyCode::Char('r' | 'R') => self.start(self.scope.clone()),
+            KeyCode::Tab => self.toggle_files(),
+            KeyCode::Char('o' | 'O' | 't' | 'T' | 'x' | 'X') | KeyCode::Delete => {
+                self.item_action(key.code)
+            }
+            KeyCode::Esc if self.files.is_some() => self.files = None,
             KeyCode::Esc => self.cancel(),
+            _ if self.files.is_some() => {
+                let files = self.files.as_mut().unwrap();
+                let last = files.entries.len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Up => files.selected = files.selected.saturating_sub(1),
+                    KeyCode::Down => files.selected = (files.selected + 1).min(last),
+                    KeyCode::Home => files.selected = 0,
+                    KeyCode::End => files.selected = last,
+                    _ => {}
+                }
+            }
             _ => {
                 let Some(&(id, _)) = self.rows.get(self.selected) else {
                     return true;
@@ -212,12 +297,134 @@ impl App {
         true
     }
 
-    fn draw(&self, frame: &mut Frame) {
+    fn selected_folder(&self) -> Option<&scan::Folder> {
+        self.rows
+            .get(self.selected)
+            .map(|&(id, _)| &self.scan.folders[id])
+    }
+
+    fn toggle_files(&mut self) {
+        if self.files.take().is_some() {
+            return;
+        }
+        let Some(path) = self
+            .selected_folder()
+            .and_then(|folder| folder.path.as_deref())
+        else {
+            return;
+        };
+        match actions::files(path) {
+            Ok((entries, skipped)) => {
+                self.status = format!(
+                    "{} files · {} unreadable · {}",
+                    entries.len(),
+                    skipped,
+                    path.display()
+                );
+                self.files = Some(FileView {
+                    entries,
+                    selected: 0,
+                });
+            }
+            Err(err) => self.status = format!("Could not list files: {err}"),
+        }
+    }
+
+    fn item_action(&mut self, key: KeyCode) {
+        let (path, directory, can_trash): (&Path, _, _) = if let Some(files) = &self.files {
+            let Some(entry) = files.entries.get(files.selected) else {
+                return;
+            };
+            (&entry.path, false, true)
+        } else {
+            let Some(folder) = self.selected_folder() else {
+                return;
+            };
+            let Some(path) = folder.path.as_deref() else {
+                return;
+            };
+            let can_trash = folder
+                .parent
+                .is_some_and(|id| self.scan.folders[id].path.is_some());
+            (path, true, can_trash)
+        };
+        match key {
+            KeyCode::Char('t' | 'T') => {
+                self.status = match actions::herdr_tab(path, directory) {
+                    Ok(()) => "Opened folder in Herdr".into(),
+                    Err(err) => format!("Could not open Herdr tab: {err}"),
+                };
+            }
+            KeyCode::Char('o' | 'O') => {
+                self.status = match actions::finder(path, directory) {
+                    Ok(()) => "Opened in Finder".into(),
+                    Err(err) => format!("Could not open Finder: {err}"),
+                };
+            }
+            _ if !can_trash => {
+                self.status = "The scan root and startup volumes cannot be moved to Trash".into()
+            }
+            _ => match actions::PendingTrash::new(path, directory) {
+                Ok(item) => self.trash = Some(item),
+                Err(err) => self.status = format!("Could not prepare Move to Trash: {err}"),
+            },
+        }
+    }
+
+    fn select_ring(&mut self, position: Position) {
+        if self.rows.is_empty() || self.files.is_some() || self.trash.is_some() {
+            return;
+        }
+        let Some(id) = rings::hit(&self.scan, self.centre, self.chart_area, position) else {
+            return;
+        };
+        let mut ancestor = self.scan.folders[id].parent;
+        while let Some(parent) = ancestor {
+            self.expanded.insert(parent);
+            ancestor = self.scan.folders[parent].parent;
+        }
+        self.rebuild_rows();
+        self.selected = self.rows.iter().position(|&(row, _)| row == id).unwrap();
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
         use Constraint::{Fill, Length, Percentage};
         let [status, body, detail, keys] =
-            Layout::vertical([Length(1), Fill(1), Length(1), Length(2)]).areas(frame.area());
-        frame.render_widget(Paragraph::new(self.status.as_str()).fg(Color::Cyan), status);
-        frame.render_widget(Paragraph::new("↑↓ Select   ←→ Collapse/Expand   Enter Zoom rings   Backspace Zoom out\nH Home scan   D Startup disk   R Rescan   Esc Cancel   Q Quit"), keys);
+            Layout::vertical([Length(1), Fill(1), Length(1), Length(3)]).areas(frame.area());
+        let message = if let Some(worker) = &self.worker {
+            let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+            let tick = worker.started.elapsed().as_millis() / SCAN_TICK.as_millis();
+            let spinner = frames[(tick % frames.len() as u128) as usize];
+            let entries = worker.progress.entries.load(Ordering::Relaxed);
+            Paragraph::new(format!(
+                "{spinner} Scanning · {entries} entries checked · {}",
+                self.status
+            ))
+        } else {
+            Paragraph::new(self.status.as_str())
+        };
+        frame.render_widget(message.fg(Color::Cyan), status);
+        frame.render_widget(Paragraph::new("↑↓ / Click ring Select   ←→ Expand/Collapse   Enter Zoom   Backspace Out\nTab Files/Tree   T Herdr tab   O Finder   Delete/X Trash\nH Home scan   D Startup disk   R Rescan   Esc Back/Cancel   Q Quit"), keys);
+        if let Some(item) = &self.trash {
+            frame.render_widget(Clear, body);
+            let prompt = format!(
+                "Move this item to Trash?\n\n{:?}\n\nY: move to Trash   N/Esc: cancel",
+                item.path
+            );
+            frame.render_widget(
+                Paragraph::new(prompt).wrap(Wrap { trim: false }).block(
+                    Block::bordered()
+                        .title(" Confirm Move to Trash ")
+                        .fg(Color::Yellow),
+                ),
+                body,
+            );
+            return;
+        }
+        if let Some(files) = &self.files {
+            self.draw_files(frame, body, detail, files);
+            return;
+        }
         let [tree, chart] = if body.width >= 76 {
             Layout::horizontal([Percentage(48), Fill(1)]).areas(body)
         } else {
@@ -225,7 +432,7 @@ impl App {
         };
         let tree_block = Block::bordered().title(" Folders ");
         let chart_block = Block::bordered().title(" Rings ");
-        let chart_area = chart_block.inner(chart);
+        self.chart_area = chart_block.inner(chart);
         let Some(&(selected, _)) = self.rows.get(self.selected) else {
             frame.render_widget(tree_block, tree);
             frame.render_widget(chart_block, chart);
@@ -243,7 +450,7 @@ impl App {
                 centre: self.centre,
                 selected,
             },
-            chart_area,
+            self.chart_area,
         );
         let folder = &self.scan.folders[selected];
         let path = folder
@@ -299,6 +506,46 @@ impl App {
             table,
             tree,
             &mut TableState::new().with_selected(Some(self.selected - offset)),
+        );
+    }
+
+    fn draw_files(&self, frame: &mut Frame, body: Rect, detail: Rect, files: &FileView) {
+        let block = Block::bordered().title(" Files in selected folder · Tab/Esc back ");
+        if files.entries.is_empty() {
+            frame.render_widget(
+                Paragraph::new("No readable regular files in this folder").block(block),
+                body,
+            );
+            return;
+        }
+        let height = block.inner(body).height.saturating_sub(1) as usize;
+        let offset = files
+            .selected
+            .saturating_sub(height / 2)
+            .min(files.entries.len().saturating_sub(height));
+        let rows = files.entries.iter().skip(offset).take(height).map(|entry| {
+            Row::new([
+                entry
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                size(entry.bytes),
+            ])
+        });
+        let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(12)])
+            .header(Row::new(["File", "Size"]).bold())
+            .row_highlight_style(Style::new().reversed())
+            .block(block);
+        frame.render_stateful_widget(
+            table,
+            body,
+            &mut TableState::new().with_selected(Some(files.selected - offset)),
+        );
+        frame.render_widget(
+            Paragraph::new(files.entries[files.selected].path.display().to_string()),
+            detail,
         );
     }
 }

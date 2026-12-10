@@ -1,16 +1,24 @@
 use std::f64::consts::TAU;
 
-use ratatui::{buffer::Buffer, layout::Rect, style::Color, widgets::Widget};
+use ratatui::{
+    buffer::Buffer,
+    layout::{Position, Rect},
+    style::Color,
+    widgets::Widget,
+};
 
 use crate::scan::Scan;
 
-const PALETTE: [Color; 6] = [
-    Color::Cyan,
-    Color::Yellow,
-    Color::Magenta,
-    Color::Green,
-    Color::LightRed,
-    Color::LightBlue,
+const PALETTE: [[u8; 4]; 6] = [
+    [37, 45, 80, 123],
+    [172, 214, 221, 229],
+    [127, 163, 176, 219],
+    [28, 70, 113, 156],
+    [124, 160, 203, 210],
+    [26, 33, 75, 111],
+];
+const QUADRANTS: [&str; 16] = [
+    " ", "▘", "▝", "▀", "▖", "▌", "▞", "▛", "▗", "▚", "▐", "▜", "▄", "▙", "▟", "█",
 ];
 
 pub struct Rings<'a> {
@@ -24,6 +32,7 @@ struct Sector {
     id: usize,
     start: f64,
     stop: f64,
+    family: usize,
     color: Color,
 }
 
@@ -32,6 +41,7 @@ fn bands(scan: &Scan, centre: usize, depth: usize, min_angle: f64) -> Vec<Vec<Se
         id: centre,
         start: 0.0,
         stop: TAU,
+        family: 0,
         color: Color::DarkGray,
     }]];
     for level in 1..depth {
@@ -49,16 +59,18 @@ fn bands(scan: &Scan, centre: usize, depth: usize, min_angle: f64) -> Vec<Vec<Se
                 if stop - start < min_angle {
                     break;
                 }
-                let color = if level == 1 {
-                    PALETTE[index % PALETTE.len()]
+                let (family, sibling) = if level == 1 {
+                    (index % PALETTE.len(), index / PALETTE.len())
                 } else {
-                    parent.color
+                    (parent.family, index)
                 };
+                let shade = (level + sibling) % 4;
                 next.push(Sector {
                     id,
                     start,
                     stop,
-                    color,
+                    family,
+                    color: Color::Indexed(PALETTE[family][shade]),
                 });
                 start = stop;
             }
@@ -71,53 +83,120 @@ fn bands(scan: &Scan, centre: usize, depth: usize, min_angle: f64) -> Vec<Vec<Se
     bands
 }
 
-impl Widget for Rings<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+struct Chart {
+    area: Rect,
+    hole: f64,
+    thickness: f64,
+    min_angle: f64,
+    bands: Vec<Vec<Sector>>,
+}
+
+impl Chart {
+    fn new(scan: &Scan, centre: usize, area: Rect) -> Option<Self> {
+        // shortcut: assumes 2:1 terminal cells, adjust if terminals expose usable cell dimensions.
         let radius = f64::from(area.width.min(area.height.saturating_mul(2))) / 2.0;
         if radius < 3.0 {
-            return;
+            return None;
         }
-        let depth = ((radius / 3.0) as usize).clamp(1, 6);
-        let min_angle = 1.0 / radius;
-        let bands = bands(self.scan, self.centre, depth, min_angle);
+        let depth = ((radius / 2.4) as usize).clamp(1, 9);
+        let min_angle = 0.65 / radius;
+        let bands = bands(scan, centre, depth, min_angle);
         let hole = radius * 0.18;
-        let thickness = (radius - hole) / depth as f64;
-        let center_x = f64::from(area.width) / 2.0;
-        let center_y = f64::from(area.height);
-        let sample = |x: f64, y: f64| {
-            let r = x.hypot(y);
-            if r < hole {
-                return None;
-            }
-            let band = (r - hole) / thickness;
-            if band.fract() > 0.85 {
-                return None;
-            }
-            let ring = bands.get(band as usize)?;
-            let angle = y.atan2(x).rem_euclid(TAU);
-            let sector = ring.get(ring.partition_point(|sector| sector.stop <= angle))?;
-            let gap = if band < 1.0 { 0.0 } else { min_angle / 4.0 };
-            if angle < sector.start + gap || angle > sector.stop - gap {
-                return None;
-            }
-            Some(if sector.id == self.selected {
+        let thickness = (radius - hole) / bands.len().max(depth.min(3)) as f64;
+        Some(Self {
+            area,
+            hole,
+            thickness,
+            min_angle,
+            bands,
+        })
+    }
+
+    fn sample(&self, x: f64, y: f64) -> Option<Sector> {
+        let r = x.hypot(y);
+        if r < self.hole {
+            return None;
+        }
+        let band = (r - self.hole) / self.thickness;
+        if (1.0 - band.fract()) * self.thickness < 0.4 {
+            return None;
+        }
+        let ring = self.bands.get(band as usize)?;
+        let angle = y.atan2(x).rem_euclid(TAU);
+        let sector = *ring.get(ring.partition_point(|sector| sector.stop <= angle))?;
+        let gap = if band < 1.0 {
+            0.0
+        } else {
+            self.min_angle / 4.0
+        };
+        (angle >= sector.start + gap && angle <= sector.stop - gap).then_some(sector)
+    }
+
+    fn pixels(&self, position: Position) -> [Option<Sector>; 4] {
+        let x = f64::from(position.x - self.area.x) - f64::from(self.area.width) / 2.0;
+        let y = f64::from(position.y - self.area.y) * 2.0 - f64::from(self.area.height);
+        [
+            self.sample(x + 0.25, y + 0.5),
+            self.sample(x + 0.75, y + 0.5),
+            self.sample(x + 0.25, y + 1.5),
+            self.sample(x + 0.75, y + 1.5),
+        ]
+    }
+}
+
+fn dominant(pixels: &[Option<Sector>; 4], exclude: Option<usize>) -> Option<Sector> {
+    pixels
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|sector| Some(sector.id) != exclude)
+        .max_by_key(|sector| {
+            pixels
+                .iter()
+                .flatten()
+                .filter(|pixel| pixel.id == sector.id)
+                .count()
+        })
+}
+
+pub fn hit(scan: &Scan, centre: usize, area: Rect, position: Position) -> Option<usize> {
+    if !area.contains(position) {
+        return None;
+    }
+    let chart = Chart::new(scan, centre, area)?;
+    dominant(&chart.pixels(position), None).map(|sector| sector.id)
+}
+
+impl Widget for Rings<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let Some(chart) = Chart::new(self.scan, self.centre, area) else {
+            return;
+        };
+        let color = |sector: Sector| {
+            if sector.id == self.selected {
                 Color::White
             } else {
                 sector.color
-            })
+            }
         };
-        for y in 0..area.height {
-            for x in 0..area.width {
-                let dx = f64::from(x) + 0.5 - center_x;
-                let dy = f64::from(y) * 2.0 + 0.5 - center_y;
-                let (symbol, fg, bg) = match (sample(dx, dy), sample(dx, dy + 1.0)) {
-                    (Some(top), bottom) => ("▀", top, bottom.unwrap_or(Color::Reset)),
-                    (None, Some(bottom)) => ("▄", bottom, Color::Reset),
-                    (None, None) => continue,
-                };
-                if let Some(cell) = buf.cell_mut((area.x + x, area.y + y)) {
-                    cell.set_symbol(symbol).set_fg(fg).set_bg(bg);
-                }
+        for position in area.positions() {
+            let pixels = chart.pixels(position);
+            let Some(sector) = dominant(&pixels, None) else {
+                continue;
+            };
+            let bg = if pixels.iter().all(Option::is_some) {
+                dominant(&pixels, Some(sector.id)).map_or(Color::Reset, color)
+            } else {
+                Color::Reset
+            };
+            // shortcut: a terminal cell has only two colors; the largest sector wins at boundaries.
+            let mask = pixels.iter().enumerate().fold(0, |mask, (i, pixel)| {
+                mask | (usize::from(pixel.is_some_and(|pixel| pixel.id == sector.id)) << i)
+            });
+            if let Some(cell) = buf.cell_mut(position) {
+                cell.set_symbol(QUADRANTS[mask])
+                    .set_fg(color(sector))
+                    .set_bg(bg);
             }
         }
     }
@@ -150,5 +229,20 @@ mod tests {
         assert_eq!(rings[1][0].stop, TAU / 2.0);
         assert_eq!(rings[1][1].stop, TAU * 0.75);
         assert_eq!(rings[2][0].stop, TAU / 4.0);
+
+        let area = Rect::new(0, 0, 40, 20);
+        assert_eq!(hit(&scan, 0, area, Position::new(20, 10)), None);
+        assert_eq!(hit(&scan, 0, area, Position::new(31, 11)), Some(1));
+        assert_eq!(hit(&scan, 0, area, Position::new(8, 9)), Some(2));
+        let child = Position::new(36, 11);
+        assert_eq!(hit(&scan, 0, area, child), Some(3));
+        let mut buffer = Buffer::empty(area);
+        Rings {
+            scan: &scan,
+            centre: 0,
+            selected: 3,
+        }
+        .render(area, &mut buffer);
+        assert_eq!(buffer.cell(child).unwrap().fg, Color::White);
     }
 }
