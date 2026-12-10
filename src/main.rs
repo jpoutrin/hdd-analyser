@@ -383,16 +383,24 @@ impl App {
                     {
                         files.preview = Some(preview::Preview::new(file.path.clone()));
                     }
-                } else if let Some(preview) = &mut files.preview {
-                    preview.key(key.code);
                 } else {
+                    let previous = files.selected;
                     let last = files.entries.len().saturating_sub(1);
                     match key.code {
                         KeyCode::Up => files.selected = files.selected.saturating_sub(1),
                         KeyCode::Down => files.selected = (files.selected + 1).min(last),
-                        KeyCode::Home => files.selected = 0,
-                        KeyCode::End => files.selected = last,
-                        _ => {}
+                        KeyCode::Home if files.preview.is_none() => files.selected = 0,
+                        KeyCode::End if files.preview.is_none() => files.selected = last,
+                        key => {
+                            if let Some(preview) = &mut files.preview {
+                                preview.key(key);
+                            }
+                        }
+                    }
+                    if files.selected != previous
+                        && let Some(preview) = &mut files.preview
+                    {
+                        preview.select(files.entries[files.selected].path.clone());
                     }
                 }
             }
@@ -556,7 +564,7 @@ impl App {
         frame.render_widget(Paragraph::new(footer), keys);
         if self.help {
             frame.render_widget(
-                Paragraph::new("Navigation\n↑/↓ or click a ring: Select folder  ·  ←/→: Collapse/expand\nEnter: Zoom rings  ·  Backspace: Zoom out\n\nSelected item\nTab: Files/tree  ·  V: Preview  ·  O: Finder  ·  T: Herdr tab\nDelete/X: Trash  ·  Arrows/Page Up/Page Down: Navigate preview\n\nScans\nR: Refresh selected folder (root: refresh all)\nH: Scan home  ·  D: Scan startup disk\n\nEsc: Back/cancel  ·  Q: Quit  ·  ?: Close help")
+                Paragraph::new("Navigation\n↑/↓ or click a ring: Select folder  ·  ←/→: Collapse/expand\nEnter: Zoom rings  ·  Backspace: Zoom out\n\nSelected item\nTab: Files/tree  ·  V: Preview  ·  O: Finder  ·  T: Herdr tab\nDelete/X: Trash  ·  ↑/↓: Select file with preview open\nPage Up/Page Down: Scroll text or turn PDF pages  ·  ←/→: Scroll sideways or turn PDF pages\n\nScans\nR: Refresh selected folder (root: refresh all)\nH: Scan home  ·  D: Scan startup disk\n\nEsc: Back/cancel  ·  Q: Quit  ·  ?: Close help")
                     .wrap(Wrap { trim: true })
                     .block(Block::bordered().title(" Shortcuts · Esc to close ")),
                 body,

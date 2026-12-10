@@ -21,6 +21,7 @@ use ratatui_image::{
     protocol::StatefulProtocol,
 };
 
+const FILE_BYTES: u64 = 32 * 1024 * 1024;
 const TEXT_BYTES: usize = 256 * 1024;
 const TEXT_LINES: usize = 4_000;
 
@@ -32,16 +33,13 @@ pub struct Preview {
 }
 
 enum State {
-    Loading(JoinHandle<Result<Content, String>>),
+    Loading(PathBuf, JoinHandle<Result<Content, String>>),
     Ready(Content),
     Failed(String),
 }
 
 enum Content {
-    Text {
-        text: String,
-        truncated: bool,
-    },
+    Text(String),
     Raster {
         image: DynamicImage,
         pdf: Option<(usize, usize)>,
@@ -51,27 +49,45 @@ enum Content {
 
 impl Preview {
     pub fn new(path: PathBuf) -> Self {
-        let source = path.clone();
         Self {
+            state: Self::loading(&path),
             path,
-            state: State::Loading(thread::spawn(move || load(&source))),
             scroll: (0, 0),
             height: 1,
         }
     }
 
+    fn loading(path: &Path) -> State {
+        let source = path.to_owned();
+        State::Loading(source.clone(), thread::spawn(move || load(&source)))
+    }
+
+    pub fn select(&mut self, path: PathBuf) {
+        self.path = path;
+        self.scroll = (0, 0);
+        // Finish the active decode before starting another, even during key repeat.
+        if !matches!(self.state, State::Loading(..)) {
+            self.state = Self::loading(&self.path);
+        }
+    }
+
     pub fn poll(&mut self) -> bool {
-        if let State::Loading(worker) = &self.state {
+        if let State::Loading(_, worker) = &self.state {
             if !worker.is_finished() {
                 return true;
             }
-            let State::Loading(worker) = std::mem::replace(
+            let State::Loading(source, worker) = std::mem::replace(
                 &mut self.state,
                 State::Failed("Preview worker failed".into()),
             ) else {
                 unreachable!()
             };
-            if let Ok(result) = worker.join() {
+            let result = worker.join();
+            if source != self.path {
+                self.state = Self::loading(&self.path);
+                return true;
+            }
+            if let Ok(result) = result {
                 self.state = match result {
                     Ok(content) => State::Ready(content),
                     Err(err) => State::Failed(err),
@@ -83,12 +99,10 @@ impl Preview {
 
     pub fn key(&mut self, key: KeyCode) {
         match &self.state {
-            State::Ready(Content::Text { text, .. }) => {
+            State::Ready(Content::Text(text)) => {
                 let last = (text.lines().count() as u16).saturating_sub(self.height);
                 let (row, column) = &mut self.scroll;
                 match key {
-                    KeyCode::Up => *row = row.saturating_sub(1),
-                    KeyCode::Down => *row = row.saturating_add(1).min(last),
                     KeyCode::PageUp => *row = row.saturating_sub(self.height),
                     KeyCode::PageDown => *row = row.saturating_add(self.height).min(last),
                     KeyCode::Home => *row = 0,
@@ -109,7 +123,10 @@ impl Preview {
                 };
                 let pages = *pages;
                 let path = self.path.clone();
-                self.state = State::Loading(thread::spawn(move || pdf_page(&path, next, pages)));
+                self.state = State::Loading(
+                    path.clone(),
+                    thread::spawn(move || pdf_page(&path, next, pages)),
+                );
             }
             _ => {}
         }
@@ -121,7 +138,7 @@ impl Preview {
         let inner = block.inner(area);
         self.height = inner.height.max(1);
         match &mut self.state {
-            State::Loading(_) => {
+            State::Loading(..) => {
                 frame.render_widget(Paragraph::new("Loading preview…").block(block), area)
             }
             State::Failed(err) => frame.render_widget(
@@ -130,16 +147,12 @@ impl Preview {
                     .block(block),
                 area,
             ),
-            State::Ready(Content::Text { text, truncated }) => {
+            State::Ready(Content::Text(text)) => {
                 self.scroll.0 = self
                     .scroll
                     .0
                     .min((text.lines().count() as u16).saturating_sub(self.height));
-                let footer = if *truncated {
-                    " Preview truncated · Arrows scroll "
-                } else {
-                    " Arrows scroll "
-                };
+                let footer = " PgUp/PgDn Scroll · ←→ Sideways ";
                 let text = if text.is_empty() {
                     "(empty file)"
                 } else {
@@ -170,8 +183,12 @@ impl Preview {
 }
 
 fn load(path: &Path) -> Result<Content, String> {
-    if !fs::symlink_metadata(path).map_err(message)?.is_file() {
+    let metadata = fs::symlink_metadata(path).map_err(message)?;
+    if !metadata.is_file() {
         return Err("The selected path is no longer a regular file".into());
+    }
+    if metadata.len() > FILE_BYTES {
+        return Err("File too large to preview (32 MiB limit).".into());
     }
     let mut reader = BufReader::new(File::open(path).map_err(message)?);
     if reader.fill_buf().map_err(message)?.starts_with(b"%PDF-")
@@ -211,26 +228,21 @@ fn load(path: &Path) -> Result<Content, String> {
 }
 
 fn text_preview(bytes: &[u8]) -> Result<Content, String> {
-    let mut truncated = bytes.len() > TEXT_BYTES;
-    let bytes = &bytes[..bytes.len().min(TEXT_BYTES)];
+    if bytes.len() > TEXT_BYTES {
+        return Err("Text file too large to preview (256 KiB limit).".into());
+    }
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let unsupported =
         || "No preview available. Expected UTF-8 text, PNG, JPEG, GIF, WebP, or PDF.".to_owned();
     if bytes.contains(&0) {
         return Err(unsupported());
     }
-    let text = match std::str::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(err) if truncated && err.error_len().is_none() => {
-            std::str::from_utf8(&bytes[..err.valid_up_to()]).map_err(message)?
-        }
-        Err(_) => return Err(unsupported()),
-    };
-    // shortcut: browse only the start of large text files; add paged reads if full-file browsing is needed.
-    let mut lines = text.lines();
-    let text = lines
-        .by_ref()
-        .take(TEXT_LINES)
+    let text = std::str::from_utf8(bytes).map_err(|_| unsupported())?;
+    if text.lines().nth(TEXT_LINES).is_some() {
+        return Err("Text file too large to preview (4,000 line limit).".into());
+    }
+    let text = text
+        .lines()
         .map(|line| {
             line.replace('\t', "    ")
                 .chars()
@@ -239,8 +251,7 @@ fn text_preview(bytes: &[u8]) -> Result<Content, String> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    truncated |= lines.next().is_some();
-    Ok(Content::Text { text, truncated })
+    Ok(Content::Text(text))
 }
 
 fn decode<R: BufRead + Seek>(mut reader: ImageReader<R>) -> Result<DynamicImage, String> {
@@ -249,7 +260,10 @@ fn decode<R: BufRead + Seek>(mut reader: ImageReader<R>) -> Result<DynamicImage,
     limits.max_image_height = Some(8_192);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode().map_err(message)?;
+    let image = reader.decode().map_err(|err| match err {
+        image::ImageError::Limits(_) => "Image too large to preview.".into(),
+        _ => message(err),
+    })?;
     Ok(if image.width().max(image.height()) > 1_200 {
         image.resize(1_200, 1_200, FilterType::Triangle)
     } else {
@@ -453,11 +467,16 @@ mod tests {
     #[test]
     fn text_preview_rejects_binary_and_bounds_text() {
         assert!(text_preview(b"a\0b").is_err());
-        let source = format!("a\t\u{1b}\n{}", "line\n".repeat(TEXT_LINES));
-        let Content::Text { text, truncated } = text_preview(source.as_bytes()).unwrap() else {
+        let source = format!("a\t\u{1b}\n{}", "line\n".repeat(TEXT_LINES - 1));
+        let Content::Text(text) = text_preview(source.as_bytes()).unwrap() else {
             panic!("expected text preview")
         };
-        assert!(truncated);
+        assert!(
+            matches!(text_preview(format!("{source}one more").as_bytes()), Err(error) if error.contains("4,000 line"))
+        );
+        assert!(
+            matches!(text_preview(&vec![b'a'; TEXT_BYTES + 1]), Err(error) if error.contains("256 KiB"))
+        );
         assert!(text.starts_with("a    �\n"));
         assert_eq!(text.lines().count(), TEXT_LINES);
     }
