@@ -209,12 +209,11 @@ mod tests {
 
     #[test]
     fn children_use_their_share_of_the_parent_including_space_for_direct_files() {
-        let node = |bytes, children| Folder {
-            name: String::new(),
-            path: None,
-            parent: None,
-            children,
-            bytes,
+        let node = |bytes, children| {
+            let mut folder = Folder::default();
+            folder.bytes = bytes;
+            folder.children = children;
+            folder
         };
         let scan = Scan {
             folders: vec![

@@ -17,7 +17,8 @@ cargo run --release -- --disk               # macOS startup disk
 | ↑ / ↓ or click a ring slice | Select a folder |
 | → / ← | Expand or collapse; move to a child or parent if already expanded/collapsed |
 | Enter / Backspace | Zoom the rings into the selected folder / back out |
-| H / D / R | Scan home / scan the startup disk / rescan |
+| H / D / R | Scan home / scan the startup disk / refresh selected folder (root: refresh all) |
+| ? | Show or close the shortcut guide |
 | Tab | Switch between the folder tree and files directly inside the selected folder |
 | V | Open or close the selected file's preview in the right pane |
 | Arrows / Page Up / Page Down | Scroll text or turn PDF pages while the preview is open |
@@ -26,7 +27,7 @@ cargo run --release -- --disk               # macOS startup disk
 | Delete / X | Ask to move the selected file or folder to Trash; confirm with Y or cancel with N/Esc |
 | Esc / Q | Return to the tree or cancel the scan / quit |
 
-While a scan runs, the status line shows a spinner and a live count of entries checked. Press Esc to cancel.
+While a scan runs, the status line shows a spinner and a live count of entries checked. Press Esc to cancel. Refresh keeps the previous results visible until the scan completes. It updates only the selected branch (the containing folder in the file view); other branches retain their last scanned sizes. If the branch contains or previously contained hard links, refresh scans the entire scope to avoid double counting.
 
 Previews support UTF-8 text, PNG, JPEG, GIF, WebP, and PDF. Images and PDF pages use native Kitty, iTerm2, or Sixel graphics when detected, and fall back to colored terminal blocks otherwise. The preview footer shows the active mode. With Herdr, native rendering requires Kitty graphics support in the outer terminal. Animated images show a still frame. PDF previews require Poppler (`brew install poppler`); use ←/→ or Page Up/Page Down to change pages. Large text previews are capped at 256 KiB or 4,000 lines. Press V or Esc to close the preview and return to file selection.
 

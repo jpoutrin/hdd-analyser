@@ -6,7 +6,7 @@ mod scan;
 use std::{
     collections::HashSet,
     env, io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -23,6 +23,7 @@ use ratatui::{
     },
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Style, Stylize},
+    text::{Line, Span},
     widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
 };
 use ratatui_image::picker::{Picker, ProtocolType};
@@ -103,7 +104,7 @@ fn home() -> io::Result<Scope> {
 }
 
 struct ScanWorker {
-    handle: JoinHandle<io::Result<Scan>>,
+    handle: JoinHandle<io::Result<(Option<usize>, Scan)>>,
     progress: Arc<ScanProgress>,
     started: Instant,
 }
@@ -126,6 +127,7 @@ struct App {
     chart_area: Rect,
     files: Option<FileView>,
     trash: Option<actions::PendingTrash>,
+    help: bool,
     graphics: Picker,
 }
 
@@ -143,6 +145,7 @@ impl App {
             chart_area: Rect::ZERO,
             files: None,
             trash: None,
+            help: false,
             graphics,
         };
         app.start(scope);
@@ -162,10 +165,38 @@ impl App {
         self.selected = 0;
         self.centre = 0;
         self.files = None;
+        self.launch(None);
+    }
+
+    fn refresh(&mut self) {
+        self.cancel();
+        let branch = self.rows.get(self.selected).and_then(|&(id, _)| {
+            let folder = &self.scan.folders[id];
+            // shortcut: any hard link in the branch triggers a full scan; track inode ownership if this is too frequent.
+            (id != 0 && !folder.has_hard_links)
+                .then(|| (id, folder.path.clone().unwrap(), folder.device))
+        });
+        self.status = branch.as_ref().map_or_else(
+            || "Entire scan scope".into(),
+            |(_, path, _)| path.display().to_string(),
+        );
+        self.launch(branch);
+    }
+
+    fn launch(&mut self, branch: Option<(usize, PathBuf, u64)>) {
+        let scope = self.scope.clone();
         let progress = Arc::new(ScanProgress::default());
         let shared = Arc::clone(&progress);
         self.worker = Some(ScanWorker {
-            handle: thread::spawn(move || scan::scan(scope, &shared)),
+            handle: thread::spawn(move || {
+                if let Some((id, path, device)) = branch {
+                    let scan = scan::scan_branch(path, device, &shared)?;
+                    if !scan.folders[0].has_hard_links || shared.cancelled.load(Ordering::Relaxed) {
+                        return Ok((Some(id), scan));
+                    }
+                }
+                scan::scan(scope, &shared).map(|scan| (None, scan))
+            }),
             progress,
             started: Instant::now(),
         });
@@ -188,11 +219,15 @@ impl App {
         }
         let worker = self.worker.take().unwrap();
         match worker.handle.join() {
-            Ok(Ok(scan)) => {
-                self.scan = scan;
-                self.rebuild_rows();
+            Ok(Ok((branch, scan))) => {
+                self.apply_scan(branch, scan);
                 self.status = format!(
-                    "{} allocated · {} folders",
+                    "{} · {} allocated · {} folders",
+                    if branch.is_some() {
+                        "Folder refreshed"
+                    } else {
+                        "Full scan"
+                    },
                     size(self.scan.folders[0].bytes),
                     self.scan.folders.len()
                 );
@@ -205,6 +240,66 @@ impl App {
             }
             Ok(Err(err)) => self.status = format!("Scan failed: {err}"),
             Err(_) => self.status = "Scan worker failed".into(),
+        }
+    }
+
+    fn apply_scan(&mut self, branch: Option<usize>, scan: Scan) {
+        let initial = self.scan.folders.is_empty();
+        let selected = self
+            .selected_folder()
+            .and_then(|folder| folder.path.clone());
+        let centre = self
+            .scan
+            .folders
+            .get(self.centre)
+            .and_then(|folder| folder.path.clone());
+        let expanded: HashSet<_> = self
+            .expanded
+            .iter()
+            .filter_map(|&id| self.scan.folders.get(id).map(|folder| folder.path.clone()))
+            .collect();
+        if let Some(id) = branch {
+            self.scan.replace_branch(id, scan);
+        } else {
+            self.scan = scan;
+        }
+        let mut selected_id = 0;
+        self.centre = 0;
+        self.expanded.clear();
+        if initial {
+            self.expanded.insert(0);
+        }
+        for (id, folder) in self.scan.folders.iter().enumerate() {
+            if expanded.contains(&folder.path) {
+                self.expanded.insert(id);
+            }
+            if folder.path == selected {
+                selected_id = id;
+            }
+            if folder.path == centre {
+                self.centre = id;
+            }
+        }
+        self.rebuild_rows();
+        self.selected = self
+            .rows
+            .iter()
+            .position(|&(id, _)| id == selected_id)
+            .unwrap_or(0);
+        if let Some(files) = self.files.take()
+            && self
+                .selected_folder()
+                .is_some_and(|folder| folder.path == selected)
+        {
+            let selected_file = files.entries.get(files.selected).map(|entry| &entry.path);
+            self.toggle_files();
+            if let Some(files) = &mut self.files {
+                files.selected = files
+                    .entries
+                    .iter()
+                    .position(|entry| Some(&entry.path) == selected_file)
+                    .unwrap_or(0);
+            }
         }
     }
 
@@ -253,24 +348,31 @@ impl App {
             }
             return true;
         }
+        if self.help {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+                self.help = false;
+            }
+            return true;
+        }
         match key.code {
+            KeyCode::Char('?') => self.help = true,
             KeyCode::Char('h' | 'H') => match home() {
                 Ok(scope) => self.start(scope),
                 Err(err) => self.status = err.to_string(),
             },
             KeyCode::Char('d' | 'D') => self.start(Scope::StartupDisk),
-            KeyCode::Char('r' | 'R') => self.start(self.scope.clone()),
+            KeyCode::Char('r' | 'R') => self.refresh(),
             KeyCode::Tab => self.toggle_files(),
             KeyCode::Char('o' | 'O' | 't' | 'T' | 'x' | 'X') | KeyCode::Delete => {
                 self.item_action(key.code)
             }
             KeyCode::Esc => {
-                if let Some(files) = &mut self.files {
-                    if files.preview.take().is_none() {
-                        self.files = None;
-                    }
-                } else {
+                if self.worker.is_some() {
                     self.cancel();
+                } else if let Some(files) = &mut self.files
+                    && files.preview.take().is_none()
+                {
+                    self.files = None;
                 }
             }
             _ if self.files.is_some() => {
@@ -379,10 +481,7 @@ impl App {
             let Some(path) = folder.path.as_deref() else {
                 return;
             };
-            let can_trash = folder
-                .parent
-                .is_some_and(|id| self.scan.folders[id].path.is_some());
-            (path, true, can_trash)
+            (path, true, self.can_trash_folder())
         };
         match key {
             KeyCode::Char('t' | 'T') => {
@@ -400,6 +499,7 @@ impl App {
             _ if !can_trash => {
                 self.status = "The scan root and startup volumes cannot be moved to Trash".into()
             }
+            _ if self.worker.is_some() => (),
             _ => match actions::PendingTrash::new(path, directory) {
                 Ok(item) => self.trash = Some(item),
                 Err(err) => self.status = format!("Could not prepare Move to Trash: {err}"),
@@ -407,8 +507,14 @@ impl App {
         }
     }
 
+    fn can_trash_folder(&self) -> bool {
+        self.selected_folder()
+            .and_then(|folder| folder.parent)
+            .is_some_and(|id| self.scan.folders[id].path.is_some())
+    }
+
     fn select_ring(&mut self, position: Position) {
-        if self.rows.is_empty() || self.files.is_some() || self.trash.is_some() {
+        if self.help || self.rows.is_empty() || self.files.is_some() || self.trash.is_some() {
             return;
         }
         let Some(id) = rings::hit(&self.scan, self.centre, self.chart_area, position) else {
@@ -425,22 +531,38 @@ impl App {
 
     fn draw(&mut self, frame: &mut Frame) {
         use Constraint::{Fill, Length, Percentage};
+        let footer = self.footer(frame.area().width);
         let [status, body, detail, keys] =
-            Layout::vertical([Length(1), Fill(1), Length(1), Length(3)]).areas(frame.area());
+            Layout::vertical([Length(1), Fill(1), Length(1), Length(footer.len() as u16)])
+                .areas(frame.area());
         let message = if let Some(worker) = &self.worker {
             let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
             let tick = worker.started.elapsed().as_millis() / SCAN_TICK.as_millis();
             let spinner = frames[(tick % frames.len() as u128) as usize];
             let entries = worker.progress.entries.load(Ordering::Relaxed);
+            let action = if self.rows.is_empty() {
+                "Scanning"
+            } else {
+                "Refreshing"
+            };
             Paragraph::new(format!(
-                "{spinner} Scanning · {entries} entries checked · {}",
+                "{spinner} {action} · {entries} entries checked · {}",
                 self.status
             ))
         } else {
             Paragraph::new(self.status.as_str())
         };
         frame.render_widget(message.fg(Color::Cyan), status);
-        frame.render_widget(Paragraph::new("↑↓ / Click ring Select   ←→ Expand/Collapse   Enter Zoom   Backspace Out\nTab Files/Tree   V Preview   T Herdr tab   O Finder   Delete/X Trash\nH Home scan   D Startup disk   R Rescan   Esc Back/Cancel   Q Quit"), keys);
+        frame.render_widget(Paragraph::new(footer), keys);
+        if self.help {
+            frame.render_widget(
+                Paragraph::new("Navigation\n↑/↓ or click a ring: Select folder  ·  ←/→: Collapse/expand\nEnter: Zoom rings  ·  Backspace: Zoom out\n\nSelected item\nTab: Files/tree  ·  V: Preview  ·  O: Finder  ·  T: Herdr tab\nDelete/X: Trash  ·  Arrows/Page Up/Page Down: Navigate preview\n\nScans\nR: Refresh selected folder (root: refresh all)\nH: Scan home  ·  D: Scan startup disk\n\nEsc: Back/cancel  ·  Q: Quit  ·  ?: Close help")
+                    .wrap(Wrap { trim: true })
+                    .block(Block::bordered().title(" Shortcuts · Esc to close ")),
+                body,
+            );
+            return;
+        }
         if let Some(item) = &self.trash {
             frame.render_widget(Clear, body);
             let prompt = format!(
@@ -550,6 +672,76 @@ impl App {
             tree,
             &mut TableState::new().with_selected(Some(self.selected - offset)),
         );
+    }
+
+    fn footer(&self, width: u16) -> Vec<Line<'static>> {
+        let mut actions = Vec::new();
+        if self.help {
+            actions.push(("Esc", "Close help"));
+        } else if self.trash.is_some() {
+            actions.extend([("Y", "Move to Trash"), ("Esc", "Cancel")]);
+        } else {
+            let folder_id = self.rows.get(self.selected).map(|&(id, _)| id);
+            if self.worker.is_some() {
+                actions.push(("Esc", "Cancel scan"));
+            }
+            actions.push((
+                "R",
+                if folder_id.unwrap_or(0) == 0 {
+                    "Refresh all"
+                } else {
+                    "Refresh folder"
+                },
+            ));
+            if let Some(files) = &self.files {
+                actions.push(("Tab", "Tree"));
+                if !files.entries.is_empty() {
+                    actions.push((
+                        "V",
+                        if files.preview.is_some() {
+                            "Close preview"
+                        } else {
+                            "Preview"
+                        },
+                    ));
+                }
+            } else if self
+                .selected_folder()
+                .is_some_and(|folder| folder.path.is_some())
+            {
+                actions.push(("Tab", "Files"));
+            }
+            if self.files.as_ref().map_or_else(
+                || {
+                    self.selected_folder()
+                        .is_some_and(|folder| folder.path.is_some())
+                },
+                |files| !files.entries.is_empty(),
+            ) {
+                actions.push(("O", "Finder"));
+                if self.worker.is_none() && (self.files.is_some() || self.can_trash_folder()) {
+                    actions.push(("X", "Trash"));
+                }
+            }
+            actions.push(("?", "All keys"));
+        }
+        let mut lines = vec![Line::default()];
+        for (key, label) in actions {
+            let mut line = lines.last_mut().unwrap();
+            if line.width() > 0 && line.width() + key.len() + label.len() + 6 > usize::from(width) {
+                lines.push(Line::default());
+                line = lines.last_mut().unwrap();
+            }
+            if !line.spans.is_empty() {
+                line.spans.push(Span::raw("   "));
+            }
+            line.spans.push(Span::styled(
+                format!("[{key}]"),
+                Style::new().fg(Color::Cyan).bold(),
+            ));
+            line.spans.push(Span::raw(format!(" {label}")));
+        }
+        lines
     }
 
     fn draw_files(frame: &mut Frame, body: Rect, detail: Rect, files: &FileView) {
