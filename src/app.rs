@@ -31,6 +31,14 @@ struct ScanWorker {
     started: Instant,
 }
 
+struct ScanView {
+    selected_path: Option<PathBuf>,
+    selected_identity: Option<actions::ItemIdentity>,
+    centre_path: Option<PathBuf>,
+    expanded_paths: HashSet<Option<PathBuf>>,
+    initial: bool,
+}
+
 struct FileView {
     entries: Vec<actions::FileEntry>,
     selected: usize,
@@ -241,40 +249,52 @@ impl App {
     }
 
     fn apply_scan(&mut self, branch: Option<usize>, scan: Scan) {
-        let initial = self.scan.folders.is_empty();
         self.cancel_listing();
-        let selected_folder = self.selected_folder();
-        let selected = selected_folder.and_then(|folder| folder.path.clone());
-        let selected_identity = selected_folder.map(folder_identity);
-        let centre = self
-            .scan
-            .folders
-            .get(self.centre)
-            .and_then(|folder| folder.path.clone());
-        let expanded: HashSet<_> = self
-            .expanded
-            .iter()
-            .filter_map(|&id| self.scan.folders.get(id).map(|folder| folder.path.clone()))
-            .collect();
+        // A refresh can change folder IDs; capture the view by path first.
+        let view = self.scan_view();
         if let Some(id) = branch {
             self.scan.replace_branch(id, scan);
         } else {
             self.scan = scan;
         }
+        self.restore_tree(&view);
+        self.refresh_file_view(&view);
+    }
+
+    fn scan_view(&self) -> ScanView {
+        let selected = self.selected_folder();
+        ScanView {
+            initial: self.scan.folders.is_empty(),
+            selected_path: selected.and_then(|folder| folder.path.clone()),
+            selected_identity: selected.map(folder_identity),
+            centre_path: self
+                .scan
+                .folders
+                .get(self.centre)
+                .and_then(|folder| folder.path.clone()),
+            expanded_paths: self
+                .expanded
+                .iter()
+                .filter_map(|&id| self.scan.folders.get(id).map(|folder| folder.path.clone()))
+                .collect(),
+        }
+    }
+
+    fn restore_tree(&mut self, view: &ScanView) {
         let mut selected_id = 0;
         self.centre = 0;
         self.expanded.clear();
-        if initial {
+        if view.initial {
             self.expanded.insert(0);
         }
         for (id, folder) in self.scan.folders.iter().enumerate() {
-            if expanded.contains(&folder.path) {
+            if view.expanded_paths.contains(&folder.path) {
                 self.expanded.insert(id);
             }
-            if folder.path == selected {
+            if folder.path == view.selected_path {
                 selected_id = id;
             }
-            if folder.path == centre {
+            if folder.path == view.centre_path {
                 self.centre = id;
             }
         }
@@ -284,16 +304,20 @@ impl App {
             .iter()
             .position(|&(id, _)| id == selected_id)
             .unwrap_or(0);
-        if !self.selected_folder().is_some_and(|folder| {
-            folder.path == selected && Some(folder_identity(folder)) == selected_identity
-        }) {
+    }
+
+    fn refresh_file_view(&mut self, view: &ScanView) {
+        let Some(files) = &self.files else { return };
+        let same_folder = self.selected_folder().is_some_and(|folder| {
+            folder.path == view.selected_path
+                && Some(folder_identity(folder)) == view.selected_identity
+        });
+        if !same_folder {
             self.files = None;
-        } else if let Some(files) = &self.files {
-            if let Some(job) = &mut self.listing {
-                job.relist_on_finish = true;
-            } else {
-                self.list_files(files.entries.get(files.selected).cloned());
-            }
+        } else if let Some(job) = &mut self.listing {
+            job.relist_on_finish = true;
+        } else {
+            self.list_files(files.entries.get(files.selected).cloned());
         }
     }
 
