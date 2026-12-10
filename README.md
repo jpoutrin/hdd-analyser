@@ -4,7 +4,7 @@ A disk usage explorer for macOS, built in Rust with Ratatui. Scans are read-only
 
 ## Run
 
-With Rust 1.88 or newer and a color terminal:
+With Rust 1.90 or newer and a color terminal:
 
 ```sh
 cargo run --release                        # home folder
@@ -19,12 +19,16 @@ cargo run --release -- --disk               # macOS startup disk
 | Enter / Backspace | Zoom the rings into the selected folder / back out |
 | H / D / R | Scan home / scan the startup disk / rescan |
 | Tab | Switch between the folder tree and files directly inside the selected folder |
+| V | Open or close the selected file's preview in the right pane |
+| Arrows / Page Up / Page Down | Scroll text or turn PDF pages while the preview is open |
 | T | Open the selected folder (or the selected file's parent) in a new Herdr tab |
 | O | Open the selected folder in Finder, or reveal the selected file |
 | Delete / X | Ask to move the selected file or folder to Trash; confirm with Y or cancel with N/Esc |
 | Esc / Q | Return to the tree or cancel the scan / quit |
 
 While a scan runs, the status line shows a spinner and a live count of entries checked. Press Esc to cancel.
+
+Previews support UTF-8 text, PNG, JPEG, GIF, WebP, and PDF. Images and PDF pages use native Kitty, iTerm2, or Sixel graphics when detected, and fall back to colored terminal blocks otherwise. The preview footer shows the active mode. With Herdr, native rendering requires Kitty graphics support in the outer terminal. Animated images show a still frame. PDF previews require Poppler (`brew install poppler`); use ←/→ or Page Up/Page Down to change pages. Large text previews are capped at 256 KiB or 4,000 lines. Press V or Esc to close the preview and return to file selection.
 
 Herdr needs a running session. Move to Trash requires macOS 15 or newer and never permanently deletes items. The scan root and startup volumes are protected. After a successful move, the app rescans the original scope.
 

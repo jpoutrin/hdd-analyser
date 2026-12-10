@@ -1,4 +1,5 @@
 mod actions;
+mod preview;
 mod rings;
 mod scan;
 
@@ -24,6 +25,7 @@ use ratatui::{
     style::{Color, Style, Stylize},
     widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
 };
+use ratatui_image::picker::{Picker, ProtocolType};
 use scan::{Scan, ScanProgress, Scope};
 
 const SCAN_TICK: Duration = Duration::from_millis(120);
@@ -48,14 +50,27 @@ fn main() -> io::Result<()> {
             None => home()?,
         },
     };
+    // Probe before Crossterm starts reading input, so it doesn't consume terminal replies.
+    let mut graphics = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    // Herdr forwards Kitty graphics only, even when the outer terminal advertises iTerm2.
+    if env::var("TERM_PROGRAM").as_deref() == Ok("herdr")
+        && graphics.protocol_type() != ProtocolType::Kitty
+    {
+        graphics = Picker::halfblocks();
+    }
     ratatui::run(|terminal| {
         let _mouse = MouseCapture;
         execute!(io::stdout(), EnableMouseCapture)?;
-        let mut app = App::new(scope);
+        let mut app = App::new(scope, graphics);
         loop {
             app.finish_scan();
+            let loading_preview = app
+                .files
+                .as_mut()
+                .and_then(|files| files.preview.as_mut())
+                .is_some_and(preview::Preview::poll);
             terminal.draw(|frame| app.draw(frame))?;
-            if app.worker.is_some() && !event::poll(SCAN_TICK)? {
+            if (app.worker.is_some() || loading_preview) && !event::poll(SCAN_TICK)? {
                 continue;
             }
             match event::read()? {
@@ -96,6 +111,7 @@ struct ScanWorker {
 struct FileView {
     entries: Vec<actions::FileEntry>,
     selected: usize,
+    preview: Option<preview::Preview>,
 }
 
 struct App {
@@ -110,10 +126,11 @@ struct App {
     chart_area: Rect,
     files: Option<FileView>,
     trash: Option<actions::PendingTrash>,
+    graphics: Picker,
 }
 
 impl App {
-    fn new(scope: Scope) -> Self {
+    fn new(scope: Scope, graphics: Picker) -> Self {
         let mut app = Self {
             scope: scope.clone(),
             worker: None,
@@ -126,6 +143,7 @@ impl App {
             chart_area: Rect::ZERO,
             files: None,
             trash: None,
+            graphics,
         };
         app.start(scope);
         app
@@ -246,17 +264,34 @@ impl App {
             KeyCode::Char('o' | 'O' | 't' | 'T' | 'x' | 'X') | KeyCode::Delete => {
                 self.item_action(key.code)
             }
-            KeyCode::Esc if self.files.is_some() => self.files = None,
-            KeyCode::Esc => self.cancel(),
+            KeyCode::Esc => {
+                if let Some(files) = &mut self.files {
+                    if files.preview.take().is_none() {
+                        self.files = None;
+                    }
+                } else {
+                    self.cancel();
+                }
+            }
             _ if self.files.is_some() => {
                 let files = self.files.as_mut().unwrap();
-                let last = files.entries.len().saturating_sub(1);
-                match key.code {
-                    KeyCode::Up => files.selected = files.selected.saturating_sub(1),
-                    KeyCode::Down => files.selected = (files.selected + 1).min(last),
-                    KeyCode::Home => files.selected = 0,
-                    KeyCode::End => files.selected = last,
-                    _ => {}
+                if matches!(key.code, KeyCode::Char('v' | 'V')) {
+                    if files.preview.take().is_none()
+                        && let Some(file) = files.entries.get(files.selected)
+                    {
+                        files.preview = Some(preview::Preview::new(file.path.clone()));
+                    }
+                } else if let Some(preview) = &mut files.preview {
+                    preview.key(key.code);
+                } else {
+                    let last = files.entries.len().saturating_sub(1);
+                    match key.code {
+                        KeyCode::Up => files.selected = files.selected.saturating_sub(1),
+                        KeyCode::Down => files.selected = (files.selected + 1).min(last),
+                        KeyCode::Home => files.selected = 0,
+                        KeyCode::End => files.selected = last,
+                        _ => {}
+                    }
                 }
             }
             _ => {
@@ -324,6 +359,7 @@ impl App {
                 self.files = Some(FileView {
                     entries,
                     selected: 0,
+                    preview: None,
                 });
             }
             Err(err) => self.status = format!("Could not list files: {err}"),
@@ -404,7 +440,7 @@ impl App {
             Paragraph::new(self.status.as_str())
         };
         frame.render_widget(message.fg(Color::Cyan), status);
-        frame.render_widget(Paragraph::new("↑↓ / Click ring Select   ←→ Expand/Collapse   Enter Zoom   Backspace Out\nTab Files/Tree   T Herdr tab   O Finder   Delete/X Trash\nH Home scan   D Startup disk   R Rescan   Esc Back/Cancel   Q Quit"), keys);
+        frame.render_widget(Paragraph::new("↑↓ / Click ring Select   ←→ Expand/Collapse   Enter Zoom   Backspace Out\nTab Files/Tree   V Preview   T Herdr tab   O Finder   Delete/X Trash\nH Home scan   D Startup disk   R Rescan   Esc Back/Cancel   Q Quit"), keys);
         if let Some(item) = &self.trash {
             frame.render_widget(Clear, body);
             let prompt = format!(
@@ -421,8 +457,15 @@ impl App {
             );
             return;
         }
-        if let Some(files) = &self.files {
-            self.draw_files(frame, body, detail, files);
+        if let Some(files) = &mut self.files {
+            let list = if let Some(preview) = &mut files.preview {
+                let [list, pane] = Layout::horizontal([Percentage(35), Fill(1)]).areas(body);
+                preview.draw(frame, pane, &self.graphics);
+                list
+            } else {
+                body
+            };
+            Self::draw_files(frame, list, detail, files);
             return;
         }
         let [tree, chart] = if body.width >= 76 {
@@ -509,7 +552,7 @@ impl App {
         );
     }
 
-    fn draw_files(&self, frame: &mut Frame, body: Rect, detail: Rect, files: &FileView) {
+    fn draw_files(frame: &mut Frame, body: Rect, detail: Rect, files: &FileView) {
         let block = Block::bordered().title(" Files in selected folder · Tab/Esc back ");
         if files.entries.is_empty() {
             frame.render_widget(
