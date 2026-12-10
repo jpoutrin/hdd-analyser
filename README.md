@@ -54,3 +54,9 @@ just uninstall                 # remove the local install
 ```
 
 Cargo installs into `~/.cargo/bin` by default. If your shell can't find `hdd-analyser`, add that directory to your `PATH`.
+
+## Checks and releases
+
+GitHub Actions runs `just check` on macOS for opened, updated, and reopened pull requests and for pushes to `main`.
+
+From a clean checkout of the `main` commit you want to release, run `just release v0.1.0` (replace the tag with your version). This runs `just check`, creates an annotated tag on `HEAD`, and pushes only that tag to GitHub. It does not publish binaries or a GitHub Release entry. If the push fails after the tag is created, retry with `git push --no-follow-tags origin refs/tags/v0.1.0` using the same tag.

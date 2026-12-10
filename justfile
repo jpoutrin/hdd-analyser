@@ -18,6 +18,11 @@ check:
     cargo clippy --locked --all-targets -- -D warnings
     cargo test --locked
 
+# Check the current commit, then create and push an annotated release tag.
+release tag: check
+    git tag -a -m "Release $1" -- "$1"
+    git push --no-follow-tags origin "refs/tags/$1"
+
 # Install hdd-analyser into Cargo's local bin directory.
 install:
     cargo install --locked --path .
